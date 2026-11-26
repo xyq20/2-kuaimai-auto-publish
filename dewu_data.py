@@ -1,11 +1,12 @@
 """Dewu inputs: its own product folders, with the shared Excel field reader."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 import re
 from typing import Mapping
+import unicodedata
 
 from openpyxl import load_workbook
 
@@ -74,6 +75,25 @@ def split_values(value: str) -> tuple[str, ...]:
     return parts
 
 
+def match_sku_images(directory: Path, colors: tuple[str, ...]) -> dict[str, Path]:
+    if not directory.is_dir():
+        return {}
+
+    def color_key(name: str) -> str:
+        return unicodedata.normalize('NFKC', name).strip().casefold()
+
+    paths = image_files(directory)
+    matched = {}
+    for color in colors:
+        candidates = [path for path in paths if color_key(path.stem) == color_key(color)]
+        if not candidates:
+            raise DewuError(f'SKU 颜色“{color}”缺少图片，请用 Excel 颜色名为图片命名：{directory}')
+        if len(candidates) > 1 or candidates[0] in matched.values():
+            raise DewuError(f'SKU 颜色“{color}”匹配到多张图片或与其他颜色重名，请核对：{directory}')
+        matched[color] = candidates[0]
+    return matched
+
+
 def amount(value: str, label: str, *, integer=False, positive=False) -> str:
     raw = value.strip().removesuffix('元').replace(',', '').strip()
     try:
@@ -125,19 +145,26 @@ class DewuProduct:
     stock: str
     bid_price: str
     listed: str
+    sku_images: Mapping[str, Path] = field(default_factory=dict)
+    title_category_text: str = ''
 
     @property
     def initial_images(self):
         return self.white_images + self.other_images
+
+    @property
+    def title_category(self):
+        return self.title_category_text or self.category[-1]
 
     def summary(self):
         return {
             'platform': 'dewu', 'excel_path': str(self.excel_path),
             'product_dir': str(self.excel_path.parent), 'title': self.selling_point,
             'style_code': self.style_code, 'brand': self.brand, 'category': list(self.category),
-            'title_category': self.category[-1], 'audience': self.audience,
+            'title_category': self.title_category, 'audience': self.audience,
             'release_price': self.release_price, 'colors': list(self.colors), 'sizes': list(self.sizes),
             'initial_images': [str(p) for p in self.initial_images],
+            'sku_images': {color: str(path) for color, path in self.sku_images.items()},
             'detail_groups': {k: [str(p) for p in v] for k, v in split_detail_images(self.detail_images).items()},
             'size_image': str(self.size_image), 'size_fit': '正码',
             'size_template': '通用裤装模板' if any('裤' in p for p in self.category) else '按页面类目模板',
@@ -164,20 +191,22 @@ def read_dewu_product(excel_path: Path) -> DewuProduct:
 
     folder = excel_path.parent
     white = image_files(folder / '白底图')
-    other = image_files(folder / '11')
+    other = image_files(folder / '11') or image_files(folder / '1：1') or image_files(folder / '1:1')
     details = image_files(folder / '详情页') or image_files(folder / '详情页图')
     charts = tuple(p for name in ('尺码表', '尺码信息表') for p in image_files(folder / name))
     if not white or not other or not details:
-        raise DewuError(f'商品目录须包含白底图、11、详情页图片：{folder}')
+        raise DewuError(f'商品目录须包含白底图、11（或 1：1）、详情页图片：{folder}')
     if len(white) + len(other) > 8:
-        raise DewuError('得物创建新品的商品图片上限 8 张，白底图与 11 合计超限')
+        raise DewuError('得物创建新品的商品图片上限 8 张，白底图与 11 / 1：1 合计超限')
     if len(charts) != 1:
         raise DewuError(f'尺码表/尺码信息表目录须有且仅有一张尺码图片，当前 {len(charts)} 张')
     split_detail_images(details)
+    colors = split_values(value('颜色'))
+    sku_images = match_sku_images(folder / 'SKU', colors)
     # The start page and carousel have different size limits; validate both now.
     import cv2
     import numpy as np
-    for image in white + other + details + charts:
+    for image in white + other + details + charts + tuple(sku_images.values()):
         decoded = cv2.imdecode(np.fromfile(str(image), dtype=np.uint8), cv2.IMREAD_UNCHANGED)
         if decoded is None:
             raise DewuError(f'图片无法解码：{image}')
@@ -185,17 +214,25 @@ def read_dewu_product(excel_path: Path) -> DewuProduct:
         if image in white + other:
             if width != height or width < 750 or width > 4096 or image.stat().st_size > 5 * 1024**2:
                 raise DewuError(f'商品图片须为 750–4096 像素正方形且不超过 5MB：{image}')
+        elif image in sku_images.values():
+            if width != height or width < 800:
+                raise DewuError(f'SKU 图片须为至少 800×800 像素的正方形：{image}')
         elif height > 30000 or image.stat().st_size > 20 * 1024**2:
             raise DewuError(f'图片超过高度 30000 或大小 20MB：{image}')
     listed = value('上下架', '商品状态')
     if listed not in {'上架', '下架'}:
         raise DewuError('Excel 上下架只能是“上架”或“下架”')
+    title_category = value('类目', required=False)
+    listing_category = value('商品类目', '商品分类', required=False) or title_category
+    category = category_path(listing_category)
+    if title_category and len(category_path(title_category)) > 1:
+        title_category = ''
     return DewuProduct(
-        excel_path.resolve(), fields, value('品牌', '商品品牌'), category_path(value('类目', '商品类目', '商品分类')),
+        excel_path.resolve(), fields, value('品牌', '商品品牌'), category,
         value('适用人群'), value('卖点提炼'), value('货号', '款式编码'),
         amount(value('发售价格'), '发售价格', integer=True, positive=True), value('外网链接', '商品链接'),
-        split_values(value('颜色')), split_values(value('尺码', '尺码（尺码表）（尺码推荐）（试穿报告）')),
+        colors, split_values(value('尺码', '尺码（尺码表）（尺码推荐）（试穿报告）')),
         white, other, details, charts[0], value('出价类型'), value('商品编码'),
         amount(value('库存'), '库存', integer=True, positive=True),
-        amount(value('出价'), '出价', positive=True), listed,
+        amount(value('出价'), '出价', positive=True), listed, sku_images, title_category,
     )

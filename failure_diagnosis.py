@@ -4,6 +4,7 @@ from local_review.config import Settings
 from local_review.deepseek import request_json, JudgmentUnavailable
 from platform_inspection import SensitiveLogRedactor
 from model_judgments import reason_text
+from log_paths import read_log_tail
 
 
 def diagnose_failure(error, artifact_dir, logger, session):
@@ -14,12 +15,9 @@ def diagnose_failure(error, artifact_dir, logger, session):
         settings = Settings.from_env()
         redactor = SensitiveLogRedactor((settings.deepseek_api_key, settings.model_api_key, settings.device_token))
         evidence = {"exception_type": type(error).__name__, "error": redactor.redact(original)[:4000]}
-        log_path = artifact_dir / "run.log"
-        if log_path.is_file():
-            with log_path.open('rb') as stream:
-                stream.seek(0, 2)
-                stream.seek(max(0, stream.tell() - 16000))
-                evidence["recent_log"] = redactor.redact(stream.read().decode('utf-8', errors='replace'))
+        recent_log = read_log_tail(artifact_dir / "run.log", 16000)
+        if recent_log:
+            evidence["recent_log"] = redactor.redact(recent_log)
         logger.info("大模型异常诊断：开始分析 %s；仅提供诊断，不自动修改或保存", type(error).__name__)
         event["api_called"] = bool(settings.deepseek_api_key)
         answer = request_json(settings,

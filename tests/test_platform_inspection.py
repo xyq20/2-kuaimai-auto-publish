@@ -211,6 +211,7 @@ class SensitiveLogRedactorTests(unittest.TestCase):
     def test_setup_logging_redacts_the_written_run_log(self):
         import kuaimai_erp
         from platform_inspection import SensitiveLogRedactor
+        from log_paths import central_log_path
 
         logger = logging.getLogger("kuaimai_erp")
         original_handlers = list(logger.handlers)
@@ -227,7 +228,7 @@ class SensitiveLogRedactorTests(unittest.TestCase):
 
         self.addCleanup(restore_logger)
         identity = "私密<标题>/42"
-        with tempfile.TemporaryDirectory() as directory:
+        with tempfile.TemporaryDirectory() as directory, patch("log_paths.LOGS_ROOT", Path(directory) / "logs"):
             redactor = SensitiveLogRedactor((identity,))
             logger = kuaimai_erp.setup_logging(Path(directory), redactor=redactor)
             logger.error(
@@ -237,7 +238,9 @@ class SensitiveLogRedactorTests(unittest.TestCase):
             )
             for handler in logger.handlers:
                 handler.flush()
-            text = (Path(directory) / "run.log").read_text(encoding="utf-8")
+            legacy_log = Path(directory) / "run.log"
+            self.assertFalse(legacy_log.exists())
+            text = central_log_path(legacy_log).read_text(encoding="utf-8")
             for handler in logger.handlers:
                 handler.close()
 

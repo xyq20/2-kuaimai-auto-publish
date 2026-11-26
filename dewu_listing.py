@@ -25,6 +25,9 @@ from attribute_runtime import (ReviewRequired, ReviewBatchRequired, split_multi_
                                _matched_excel_variants)
 from learning_models import CandidateValue, canonical_sha256
 
+START_CONFIG_ENDPOINT = '/api/v1/h5/biz/nps/applyListConfig'
+DRAFT_SAVE_ENDPOINT = '/api/v1/h5/biz/nps/saveOrUpdateDraft'
+DRAFT_RESULT_PATH = '/main/newProductApply/spuEdit/result'
 REVIEW_ENDPOINT = '/api/v1/h5/biz/nps/v2/newApply'
 SUBMITTED_STATUSES = {'submitted_for_review', 'already_submitted'}
 WHITE_BACKGROUND_RECIPE = 'dewu-matting-1x1-white-v1'
@@ -81,6 +84,12 @@ def input_fingerprint(product):
         with path.open('rb') as source:
             for chunk in iter(lambda: source.read(1024 * 1024), b''):
                 digest.update(chunk)
+    sku_images = getattr(product, 'sku_images', {})
+    if sku_images:
+        digest.update(b'\0dewu-sku-images\0')
+        digest.update(json.dumps(
+            {color: [str(path.resolve()), image_fingerprint(path)] for color, path in sku_images.items()},
+            ensure_ascii=False, sort_keys=True).encode())
     return digest.hexdigest()
 
 
@@ -111,13 +120,22 @@ def needs_sku_code_update(previous, explicit_url, fingerprint, already_saved):
 
 def white_backgrounds_complete(product, report):
     """Only a verified derived image receipt can satisfy the white-image step."""
-    paths = product.white_images[:2]
-    groups = report.get('steps', {}).get('carousel', {}).get('groups', [])
+    carousel = report.get('steps', {}).get('carousel', {})
+    groups = carousel.get('groups', [])
+    colors = carousel.get('colors')
     if not groups:
+        return False
+    if colors is not None and (colors != list(product.colors) or len(colors) != len(groups)
+                               or set(colors) != set(product.sku_images)):
         return False
     receipts = report.get('steps', {}).get('white_backgrounds', [])
     for group_index, urls in enumerate(groups, 1):
         label = f'商品轮播图-{group_index}'
+        paths = product.white_images[:2]
+        if colors is not None:
+            color = colors[group_index - 1]
+            label = f'商品轮播图-颜色-{color}'
+            paths = (product.sku_images[color],)
         uploads = report.get('uploads', {}).get(label, [])
         for index, path in enumerate(paths):
             matching = [r for r in receipts if r.get('group') == label and r.get('index') == index]
@@ -482,14 +500,28 @@ class DewuListing:
                     .map(e=>e.innerText.trim())''')
             elif await el.count() == 1:
                 if await el.locator('.el-select__tags').count():
-                    popup = await self.open_attribute_select(el, True)
-                    search = el.locator('input.el-select__input')
-                    if await search.count():
-                        await search.fill('')
-                    selected = popup.locator('.el-select-dropdown__item.selected')
-                    await self.wait(lambda: selected.count(), f'{label}保存后未取得已选值')
-                    actual = [s.strip() for s in await selected.all_text_contents()]
-                    await self.close_select_dropdown(el, 'el', popup)
+                    # Saved values may render as tags before the lazy-loaded
+                    # dropdown contains any options, including collapsed tags.
+                    actual = await el.evaluate('''root=>{''' + SELECT_VUE_OWNER_JS + '''
+                        const vm = selectVueOwner(root);
+                        if (!Array.isArray(vm?.value) || !Array.isArray(vm?.selected)
+                            || vm.value.length !== vm.selected.length) return null;
+                        const labels = vm.selected.map((option, index) => {
+                            if (option?.value !== vm.value[index] || typeof option.currentLabel !== 'string')
+                                return '';
+                            return option.currentLabel.trim();
+                        });
+                        return labels.every(Boolean) ? labels : null;
+                    }''')
+                    if actual is None:
+                        popup = await self.open_attribute_select(el, True)
+                        search = el.locator('input.el-select__input')
+                        if await search.count():
+                            await search.fill('')
+                        selected = popup.locator('.el-select-dropdown__item.selected')
+                        await self.wait(lambda: selected.count(), f'{label}保存后未取得已选值')
+                        actual = [s.strip() for s in await selected.all_text_contents()]
+                        await self.close_select_dropdown(el, 'el', popup)
                 else:
                     actual = [await el.locator('.el-input__inner').input_value()]
             elif await ant.count() == 1:
@@ -700,63 +732,125 @@ class DewuListing:
                 await asyncio.gather(*pending, return_exceptions=True)
 
     async def save_draft(self):
+        from playwright.async_api import Error as PlaywrightError
+
         receipt = {}
-        pending = []
+        response_task = None
+        source_url = self.page.url
+        self.report.pop('save_receipt', None)
+
         async def read_response(response):
-            receipt.update(endpoint=urlsplit(response.url).path, http_status=response.status)
             try:
-                body = await response.json()
-                receipt.update(code=body.get('code'), message=str(body.get('msg') or '')[:500])
-            except Exception:
-                receipt['invalid_response'] = True
-            receipt['complete'] = True
+                raw = await response.body()
+            except PlaywrightError:
+                receipt.update(invalid_response=True, response_issue='body_unavailable')
+                return
+            if not raw.strip():
+                receipt.update(invalid_response=True, response_issue='empty_body')
+                return
+            try:
+                body = json.loads(raw)
+            except (ValueError, RecursionError):
+                receipt.update(invalid_response=True, response_issue='invalid_json')
+                return
+            code = body.get('code') if isinstance(body, dict) else None
+            if isinstance(code, str) and re.fullmatch(r'[0-9]{1,12}', code):
+                code = int(code)
+            if type(code) is not int:
+                receipt.update(invalid_response=True, response_issue='missing_business_code')
+                return
+            receipt.update(code=code, message=str(body.get('msg') or '')[:500])
+
         def saved_response(response):
+            nonlocal response_task
             url = urlsplit(response.url)
-            if (url.hostname == 'stark.dewu.com'
-                    and url.path == '/api/v1/h5/biz/nps/saveOrUpdateDraft'
-                    and response.request.method == 'POST'):
-                pending.append(asyncio.create_task(read_response(response)))
+            if (response_task is None and url.scheme == 'https' and url.netloc == 'stark.dewu.com'
+                    and url.path == DRAFT_SAVE_ENDPOINT and response.request.method == 'POST'):
+                receipt.update(endpoint=url.path, http_status=response.status)
+                response_task = asyncio.create_task(read_response(response))
+
         self.page.on('response', saved_response)
         try:
             await self.page.get_by_role('button', name='保存草稿', exact=True).click()
             success = self.page.locator('.el-message--success:visible,.ant-message-success:visible').filter(
                 has_text=re.compile('保存成功|草稿.*成功|成功.*草稿'))
             async def completed():
-                if receipt.get('complete'):
-                    self.report['save_receipt'] = {k: v for k, v in receipt.items() if k != 'complete'}
-                    if not (200 <= receipt['http_status'] < 300 and receipt.get('code') == 200):
-                        raise DewuError('保存得物草稿失败：' + (receipt.get('message') or str(self.report['save_receipt'])))
-                elif pending:
+                http_ok = 200 <= receipt.get('http_status', 0) < 300
+                if receipt and not http_ok:
+                    raise DewuError(f"保存得物草稿失败，HTTP {receipt['http_status']}")
+                if response_task is not None:
+                    if not response_task.done():
+                        return False
+                    response_task.result()
+                    code = receipt.get('code')
+                    if code is not None and code != 200:
+                        raise DewuError('保存得物草稿失败：' + (receipt['message'] or f'业务码 {code}'))
+                url = urlsplit(self.page.url)
+                query = parse_qs(url.query)
+                draft_result = (url.scheme == 'https' and url.netloc == 'stark.dewu.com'
+                                and url.path == DRAFT_RESULT_PATH and query.get('preType') == ['2'])
+                if http_ok and draft_result:
+                    if receipt.get('code') == 200:
+                        return 'business_receipt'
+                    # A full navigation may discard the response body before
+                    # Playwright reads it. This page is also used for other
+                    # actions, so bind it to this save POST and style code.
+                    if (receipt.get('response_issue') in {'body_unavailable', 'empty_body'}
+                            and valid_draft_url(source_url)
+                            and query.get('articleNumber') == [self.product.style_code]
+                            and await self.page.get_by_text('提交成功', exact=True).filter(visible=True).count()):
+                        return 'matching_result_page'
                     return False
-                else:
+                if response_task is None and self.page.url == source_url:
                     errors = [error for error in await self.form_validation_errors()
                               if not error.startswith('商品货号已存在')]
                     if errors:
                         self.report['validation_errors'] = errors
                         raise DewuError('保存得物草稿校验未通过：' + '；'.join(errors))
-                if await success.count():
-                    return True
-                url = urlsplit(self.page.url)
-                # Dewu uses the same result screen wording for several actions.
-                # Only accept it after the observed draft-save endpoint succeeded.
-                return (receipt.get('complete') and receipt.get('code') == 200
-                        and 200 <= receipt.get('http_status', 0) < 300
-                        and url.hostname == 'stark.dewu.com'
-                        and url.path == '/main/newProductApply/spuEdit/result'
-                        and parse_qs(url.query).get('preType') == ['2'])
-            await self.wait(completed, '保存草稿后未收到成功响应或确认页面')
-            if receipt:
-                self.report['save_receipt'] = {**{k: v for k, v in receipt.items() if k != 'complete'},
-                                               'result_url': self.page.url}
+                if self.page.url == source_url and not receipt.get('invalid_response') and await success.count():
+                    return 'success_toast'
+                return False
+
+            async def poll():
+                try:
+                    return await completed()
+                except PlaywrightError as exc:
+                    if 'Execution context was destroyed' not in str(exc):
+                        raise
+                    return False
+
+            unconfirmed = '保存草稿后未收到成功响应或确认页面'
+            try:
+                confirmed_by = await self.wait(poll, unconfirmed)
+            except DewuError as exc:
+                if str(exc) == unconfirmed and receipt:
+                    issue = receipt.get('response_issue')
+                    if response_task is not None and not response_task.done():
+                        issue = 'body_not_read'
+                    detail = {'body_unavailable': '回执内容不可读', 'empty_body': '回执内容为空',
+                              'invalid_json': '回执不是有效 JSON', 'missing_business_code': '回执缺少有效业务码',
+                              'body_not_read': '读取回执超时'}.get(issue, '未发现保存成功提示')
+                    raise DewuError(f'得物草稿保存状态未确认（HTTP {receipt["http_status"]}，{detail}）。'
+                                    '请先核对原草稿再重试。') from exc
+                raise
+            receipt.update(confirmed_by=confirmed_by, result_url=self.page.url)
+            if confirmed_by == 'matching_result_page':
+                self.logger.info('得物保存回执不可读，已通过同货号的保存结果页确认')
         finally:
             self.page.remove_listener('response', saved_response)
-            if pending:
-                await asyncio.gather(*pending)
+            if response_task is not None:
+                if not response_task.done():
+                    response_task.cancel()
+                    receipt.update(invalid_response=True, response_issue='body_not_read')
+                await asyncio.gather(response_task, return_exceptions=True)
+            if receipt:
+                self.report['save_receipt'] = receipt
 
     async def basic(self):
         p = self.product
-        await self.set_input(self.page.get_by_placeholder('卖点提炼', exact=True).filter(visible=True), p.selling_point, '卖点提炼')
-        await self.set_input(self.page.get_by_placeholder('类目', exact=True).filter(visible=True), p.category[-1], '结构化标题类目')
+        title_category = getattr(p, 'title_category', p.category[-1])
+        await self.set_input(self.title_input('卖点提炼'), p.selling_point, '卖点提炼')
+        await self.set_input(self.title_input('类目'), title_category, '结构化标题类目')
         await self.fill_field('货号', p.style_code)
         await self.select(await self.unique(self.item('发售价格'), '发售价格'), '有发售价格', '发售价格方式')
         await self.set_input(self.page.get_by_placeholder('请输入发售价格', exact=True), p.release_price, '发售价格')
@@ -779,7 +873,27 @@ class DewuListing:
             await self.materials(str(match[1]))
             attributes['成分含量'] = str(match[1])
         self.report['steps']['basic'] = {'attributes': attributes, 'release_price': p.release_price,
-                                         'style_code': p.style_code, 'title_category': p.category[-1]}
+                                         'style_code': p.style_code, 'title_category': title_category,
+                                         'selling_point': p.selling_point}
+
+    def title_input(self, placeholder):
+        return self.page.get_by_placeholder(placeholder, exact=True).filter(visible=True)
+
+    def color_inputs(self, scope):
+        return scope.locator('input[placeholder="请选择或输入标准色"]')
+
+    async def verify_title_and_colors(self):
+        p = self.product
+        for placeholder, label, expected in (
+            ('卖点提炼', '卖点提炼', p.selling_point),
+            ('类目', '结构化标题类目', getattr(p, 'title_category', p.category[-1])),
+        ):
+            field = await self.unique(self.title_input(placeholder), label)
+            if await field.input_value() != expected:
+                raise DewuError(f'{label}在保存前与 Excel 不一致，停止保存')
+        scope = await self.unique(self.item('颜色'), '颜色规格')
+        if await self.color_inputs(scope).evaluate_all('es=>es.map(e=>e.value)') != list(p.colors):
+            raise DewuError('颜色规格在保存前与 Excel 不一致，停止保存')
 
     async def materials(self, text):
         scope = await self.unique(self.item('成分含量'), '成分含量')
@@ -806,7 +920,7 @@ class DewuListing:
 
     async def colors(self):
         scope = await self.unique(self.item('颜色'), '颜色规格')
-        inputs = scope.locator('input[placeholder="请选择或输入标准色"]')
+        inputs = self.color_inputs(scope)
         for index, color in enumerate(self.product.colors):
             if await inputs.count() <= index:
                 await scope.get_by_role('button', name='新增', exact=True).last.click()
@@ -832,7 +946,11 @@ class DewuListing:
         if await add.count():
             await add.click()
         else:
-            await scope.locator('.size-box').get_by_role('button', name='编辑', exact=True).click()
+            # A saved draft can also have size recommendation and try-on cards.
+            header = scope.locator('.size-box > .line').filter(
+                has=self.page.locator('.size-title').filter(has_text=exact('尺码表')))
+            edit = header.get_by_role('button', name='编辑', exact=True)
+            await (await self.unique(edit, '尺码表编辑')).click()
         drawer = self.page.locator('.ant-drawer-content:visible').filter(has_text='添加尺码表')
         await self.unique(drawer, '添加尺码表')
         if any('裤' in name for name in self.product.category):
@@ -1080,6 +1198,75 @@ class DewuListing:
         if seen != expected:
             raise DewuError(f'SKU 颜色/尺码组合不全：缺少 {sorted(expected - seen)}')
 
+    def sku_row(self, table, color_column, size_column, color, size):
+        return table.locator('.el-table__body-wrapper tr.el-table__row').filter(
+            has=self.page.locator(color_column).filter(has_text=exact(color))).filter(
+            has=self.page.locator(size_column).filter(has_text=exact(size)))
+
+    def sku_image_switch(self):
+        return self.page.locator('.sku-number:visible').filter(
+            has_text='按SKU维度配置SKU主图').get_by_role('switch')
+
+    async def upload_sku_images(self):
+        images = getattr(self.product, 'sku_images', {})
+        if not images:
+            return
+
+        switch = self.sku_image_switch()
+        if not await switch.count():
+            raise DewuError('当前得物类目未开放“按SKU维度配置SKU主图”，无法关联 SKU 目录图片')
+        switch = await self.unique(switch, '按SKU维度配置SKU主图')
+        async def sku_main_image_enabled():
+            return await switch.get_attribute('aria-checked') == 'true'
+
+        if not await sku_main_image_enabled():
+            await switch.click()
+        await self.wait(sku_main_image_enabled, 'SKU 主图配置开关未开启')
+
+        receipts = self.report['steps'].setdefault('sku_images', [])
+        hashes = {color: image_fingerprint(path) for color, path in images.items()}
+        seen = set()
+        async for table, rows in self.sku_pages():
+            color_column = await self.sku_column(table, '颜色')
+            size_column = await self.sku_column(table, '尺码')
+            for row in rows:
+                color, size = row['颜色'], row['尺码']
+                seen.add((color, size))
+                image = images[color]
+                label = f'{color}/{size} SKU主图'
+                sku = self.sku_row(table, color_column, size_column, color, size)
+                control = await self.unique(sku.locator('td.sku-merge-image-column .spu-logo-select'), label)
+                preview = control.locator('.image-wrapper:visible')
+
+                async def read_url():
+                    return await preview.evaluate_all(r'''elements => {
+                        if (elements.length !== 1) return '';
+                        const match = elements[0].style.backgroundImage.match(/^url\(["']?(https?:[^"']+?)["']?\)$/);
+                        return match ? match[1].split('?')[0] : '';
+                    }''')
+
+                current = await read_url()
+                previous = [r for r in receipts if (r['color'], r['size']) == (color, size)]
+                source = {'color': color, 'size': size, 'path': str(image), 'sha256': hashes[color]}
+                if await preview.count():
+                    if current and previous == [{**source, 'url': current}]:
+                        continue
+                    raise DewuError(f'{label}已有未匹配的图片，请核对并清空该行主图后重试')
+
+                upload = control.locator('.sele-card:visible')
+                await (await self.unique(upload, label + '上传区')).hover()
+                inputs = upload.locator('input[type=file]')
+                await self.wait(lambda: inputs.count(), f'{label}未加载本地上传控件')
+                if await inputs.count() != 1:
+                    raise DewuError(f'{label}没有唯一的本地上传控件')
+                await inputs.set_input_files(str(image))
+                url = await self.wait(read_url, f'{label}未收到上传确认', timeout=self.upload_timeout)
+                for receipt in previous:
+                    receipts.remove(receipt)
+                receipts.append({**source, 'url': url})
+                self.persist()
+        receipts[:] = [receipt for receipt in receipts if (receipt['color'], receipt['size']) in seen]
+
     async def update_sku_codes(self, *, check_batch=False):
         p = self.product
         data = []
@@ -1097,9 +1284,7 @@ class DewuListing:
             code_column = await self.sku_column(table, '商品编码')
             for row in current:
                 color, size = row['颜色'], row['尺码']
-                sku = table.locator('.el-table__body-wrapper tr.el-table__row').filter(
-                    has=self.page.locator(color_column).filter(has_text=exact(color))).filter(
-                    has=self.page.locator(size_column).filter(has_text=exact(size)))
+                sku = self.sku_row(table, color_column, size_column, color, size)
                 code = sku.locator(code_column).locator('input:not([type=hidden])')
                 await self.set_input(code, p.sku_code + size, f'{color}/{size} 商品编码')
             updated = await self.sku_snapshot(table)
@@ -1138,6 +1323,75 @@ class DewuListing:
     async def detail_count_matches(self, card, expected):
         return await self.detail_count(card) == expected
 
+    async def fill_sku_product_images(self):
+        if await self.sku_image_switch().count():
+            await self.verify_carousel()
+            await self.process_white_backgrounds()
+            await self.upload_sku_images()
+            return
+        plans = await self.verify_color_carousel()
+        await self.process_white_backgrounds(plans)
+
+    async def verify_color_carousel(self):
+        """Use the platform's color groups when the SKU image switch is unavailable."""
+        p = self.product
+        scope = await self.unique(self.item('商品轮播图'), '商品轮播图')
+        if await scope.locator('.du-upload').count() != len(p.colors):
+            raise DewuError('得物轮播图没有与 Excel 对应的颜色分组')
+        uploads = self.report['uploads']
+        receipts = self.report['steps'].setdefault('white_backgrounds', [])
+        known = {entry['url']: entry.get('sha256') for label, entries in uploads.items()
+                 if label == '商品图片' or label.startswith('商品轮播图-')
+                 for entry in entries if entry.get('url')}
+        generated = {r['result_url']: r for r in receipts
+                     if r.get('recipe') == WHITE_BACKGROUND_RECIPE and r.get('result_url') and r.get('source_url')}
+        for url, receipt in generated.items():
+            known[url] = receipt.get('sha256')
+            known.setdefault(receipt['source_url'], receipt.get('sha256'))
+
+        pending = []
+        for color in p.colors:
+            label = f'商品轮播图-颜色-{color}'
+            row = scope.locator('tr.el-table__row').filter(
+                has=self.page.locator('.commodityCarousel-class').filter(has_text=exact(color)))
+            group = await self.unique(row.locator('.du-upload'), label)
+            current = await self.image_urls(group)
+            if any(not known.get(url) for url in current):
+                raise DewuError(f'{label}已有未匹配的图片，请核对草稿后重试')
+            paths = (p.sku_images[color], *p.other_images)
+            pending.append((group, label, paths, current))
+
+        plans = []
+        result = []
+        for group, label, paths, current in pending:
+            prefix = []
+            for path, url in zip(paths, current):
+                if image_fingerprint(path) != known[url]:
+                    break
+                prefix.append({'path': str(path), 'sha256': known[url], 'url': url})
+            if await self.image_urls(group) != current:
+                raise DewuError(f'{label}图片在核对后发生变化')
+            for index in range(len(current) - 1, len(prefix) - 1, -1):
+                card = group.locator('.el-upload-list > li').nth(index)
+                await card.locator('.w88_img_wrap').hover()
+                delete = card.locator('.el-icon-delete').locator('xpath=..')
+                await (await self.unique(delete, f'{label}移除预填图片')).click()
+                await self.wait(lambda: self.carousel_urls_match(group, current[:index]),
+                                f'{label}更新配图时图片回读不一致')
+            uploads[label] = prefix
+            receipts[:] = [r for r in receipts if r.get('group') != label]
+            if prefix and prefix[0]['url'] in generated:
+                receipt = generated[prefix[0]['url']]
+                receipts.append({**receipt, 'group': label, 'index': 0, 'path': str(paths[0]), 'status': 'applied'})
+            await self.upload(group, paths, label)
+            result.append(await self.image_urls(group))
+            plans.append((group, label, paths, paths[:1]))
+        self.report['steps']['carousel'] = {'count': len(plans[0][2]), 'groups': result, 'colors': list(p.colors)}
+        return plans
+
+    async def carousel_urls_match(self, group, expected):
+        return await self.image_urls(group) == expected
+
     async def verify_carousel(self):
         uploaded = self.report.get('uploads', {}).get('商品图片', [])
         expected = [entry['url'] for entry in uploaded]
@@ -1168,7 +1422,9 @@ class DewuListing:
             result.append(await self.image_urls(group))
         self.report['steps']['carousel'] = {'count': len(expected), 'groups': result}
 
-    async def reconcile_white_backgrounds(self, group, label):
+    async def reconcile_white_backgrounds(self, group, label, paths=None):
+        if paths is None:
+            paths = self.product.white_images[:2]
         current = await self.image_urls(group)
         receipts = self.report['steps'].setdefault('white_backgrounds', [])
         recorded = self.report.get('uploads', {}).get(label, [])
@@ -1176,7 +1432,6 @@ class DewuListing:
             if receipt.get('group') != label:
                 continue
             index = receipt.get('index')
-            paths = self.product.white_images[:2]
             if not (isinstance(index, int) and 0 <= index < len(paths)
                     and index < len(current) and index < len(recorded)
                     and receipt.get('recipe') == WHITE_BACKGROUND_RECIPE
@@ -1193,23 +1448,25 @@ class DewuListing:
             else:
                 raise DewuError('白底图与已记录的原图、生成图均不匹配，请核对草稿')
 
-    async def process_white_backgrounds(self):
-        """Use Dewu's native editor on the first two white images, in order."""
-        paths = self.product.white_images[:2]
-        if tuple(self.product.initial_images[:len(paths)]) != tuple(paths):
-            raise DewuError('前两张轮播图必须对应白底图目录中的图片')
-        scope = await self.unique(self.item('商品轮播图'), '商品轮播图')
-        groups = scope.locator('.du-upload')
-        if not await groups.count():
-            raise DewuError('未找到商品轮播图上传区域')
+    async def process_white_backgrounds(self, plans=None):
+        """Use Dewu's native editor on the required leading white images."""
+        if plans is None:
+            paths = self.product.white_images[:2]
+            images = self.product.initial_images
+            if tuple(images[:len(paths)]) != tuple(paths):
+                raise DewuError('前两张轮播图必须对应白底图目录中的图片')
+            scope = await self.unique(self.item('商品轮播图'), '商品轮播图')
+            groups = scope.locator('.du-upload')
+            if not await groups.count():
+                raise DewuError('未找到商品轮播图上传区域')
+            plans = [(groups.nth(i), f'商品轮播图-{i + 1}', images, paths) for i in range(await groups.count())]
         receipts = self.report['steps'].setdefault('white_backgrounds', [])
-        for group_index in range(await groups.count()):
-            group, label = groups.nth(group_index), f'商品轮播图-{group_index + 1}'
-            await self.reconcile_white_backgrounds(group, label)
+        for group_index, (group, label, images, paths) in enumerate(plans):
+            await self.reconcile_white_backgrounds(group, label, paths)
             for index, path in enumerate(paths):
                 before = await self.image_urls(group)
                 records = self.report.get('uploads', {}).get(label, [])
-                if not (len(before) == len(records) == len(self.product.initial_images)
+                if not (len(before) == len(records) == len(images)
                         and before == [r['url'] for r in records]
                         and records[index].get('path') == str(path)
                         and records[index].get('sha256') == image_fingerprint(path)):
@@ -1259,6 +1516,67 @@ class DewuListing:
                 self.report['steps']['carousel']['groups'][group_index] = expected
                 self.persist()
 
+    async def open_form(self, resume_url):
+        target = resume_url or DEWU_START_URL
+        target_path = urlsplit(target).path
+        config_status = None
+        reopened_from_dashboard = False
+        login_reported = False
+
+        def on_response(response):
+            nonlocal config_status
+            endpoint = urlsplit(response.url)
+            current = urlsplit(self.page.url)
+            if (endpoint.hostname != 'stark.dewu.com' or endpoint.path != START_CONFIG_ENDPOINT
+                    or current.hostname != 'stark.dewu.com' or current.path != target_path):
+                return
+            if response.status != config_status:
+                self.logger.info('得物新品配置接口返回 HTTP %s', response.status)
+            config_status = response.status
+
+        async def ready():
+            nonlocal config_status, reopened_from_dashboard, login_reported
+            current = urlsplit(self.page.url)
+            if current.hostname == 'stark.dewu.com' and current.path == '/':
+                # The public homepage hosts the login form. Keep it open for manual sign-in.
+                if not login_reported:
+                    self.logger.info('得物页面已返回商家首页，请在专用 Chrome 中完成登录')
+                    login_reported = True
+                    reopened_from_dashboard = False
+                return False
+            if (current.hostname == 'stark.dewu.com'
+                    and (current.path == '/main' or current.path.startswith('/main/'))):
+                if not reopened_from_dashboard:
+                    reopened_from_dashboard = True
+                    login_reported = False
+                    config_status = None
+                    self.logger.info('得物已进入商家工作台，重新打开目标表单')
+                    await self.page.goto(target, wait_until='domcontentloaded')
+                return False
+            if resume_url:
+                return await self.page.get_by_placeholder('卖点提炼', exact=True).filter(visible=True).count()
+            if (current.hostname != 'stark.dewu.com' or current.path != target_path
+                    or config_status is None or not 200 <= config_status < 300):
+                return False
+            return await self.item('商品品牌').first.is_visible()
+
+        if not resume_url:
+            self.page.on('response', on_response)
+        try:
+            self.logger.info('等待得物登录/页面加载。如需登录，请在专用 Chrome 中完成')
+            await self.page.goto(target, wait_until='domcontentloaded')
+            try:
+                await self.wait(ready, '得物登录或页面加载超时', timeout=self.login_timeout)
+            except DewuError as error:
+                if config_status == 401 or urlsplit(self.page.url).path == '/':
+                    raise DewuError('得物登录等待超时，请在专用 Chrome 中完成商家登录后重试') from error
+                if config_status is not None and not 200 <= config_status < 300:
+                    raise DewuError(f'得物新品配置接口返回 HTTP {config_status}，表单未就绪') from error
+                raise
+        finally:
+            if not resume_url:
+                self.page.remove_listener('response', on_response)
+
     async def run(self, *, save=True, resume_url='', on_created=None, sku_codes_only=False,
                   white_images_only=False, maintenance=False, submit_review=False):
         try:
@@ -1270,22 +1588,8 @@ class DewuListing:
             if resume_url:
                 if not valid_draft_url(resume_url):
                     raise DewuError('恢复地址必须是 stark.dewu.com 的新品草稿编辑地址')
-                await self.page.goto(resume_url, wait_until='domcontentloaded')
                 self.report['draft_url'] = resume_url
-            else:
-                await self.page.goto(DEWU_START_URL, wait_until='domcontentloaded')
-            async def ready():
-                parsed = urlsplit(self.page.url)
-                if parsed.hostname == 'stark.dewu.com' and (
-                        parsed.path in ('/', '/main') or parsed.path.startswith('/main/')):
-                    # Manual sign-in can return to the merchant dashboard.
-                    # Re-enter the requested form using the established session.
-                    await self.page.goto(resume_url or DEWU_START_URL, wait_until='domcontentloaded')
-                if resume_url:
-                    return await self.page.get_by_placeholder('卖点提炼', exact=True).filter(visible=True).count()
-                return await self.item('商品品牌').first.is_visible()
-            self.logger.info('等待得物登录/页面加载；如需登录，请在专用 Chrome 中完成')
-            await self.wait(ready, '得物登录或页面加载超时', timeout=self.login_timeout)
+            await self.open_form(resume_url)
             guide = self.page.locator('.el-dialog:visible').filter(has_text='单品发布、批量发布都支持AI自动识别')
             if await guide.count():
                 await guide.get_by_role('button', name='Close', exact=True).click()
@@ -1302,16 +1606,18 @@ class DewuListing:
             if brand != self.product.brand or not re.search(
                     r'已选类目[：:]\s*' + r'\s*>>\s*'.join(map(re.escape, self.product.category)), category_text):
                 raise DewuError('草稿品牌或类目与 Excel 不一致，停止填写')
-            steps = (
-                ('基础属性', self.basic), ('颜色', self.colors), ('商品轮播图', self.verify_carousel),
-                ('前两张白底图抠图并应用', self.process_white_backgrounds),
+            shared_images = (('商品轮播图', self.verify_carousel),
+                             ('前两张白底图抠图并应用', self.process_white_backgrounds))
+            color_images = bool(getattr(self.product, 'sku_images', {}))
+            steps = (('基础属性', self.basic), ('颜色', self.colors)) + (
+                () if color_images else shared_images) + (
                 ('图片解析尺码表', self.size_chart), ('尺码推荐与试穿模板', self.recommendations),
-                ('SKU 出价与库存', self.sku_batch), ('详情图片', self.detail_images),
-            )
+                ('SKU 出价与库存', self.sku_batch),
+            ) + ((('SKU 颜色配图', self.fill_sku_product_images),) if color_images else ()) + (
+                ('详情图片', self.detail_images),)
             if maintenance or sku_codes_only or white_images_only:
                 steps = ((('SKU 商品编码追加尺码', self.update_sku_codes),) if sku_codes_only else ()) + (
-                    (('商品轮播图', self.verify_carousel), ('前两张白底图抠图并应用', self.process_white_backgrounds))
-                    if white_images_only else ())
+                    shared_images if white_images_only else ())
             for label, step in steps:
                 self.logger.info('得物：%s', label)
                 while True:
@@ -1332,6 +1638,8 @@ class DewuListing:
                         await self.on_review(exc)
                         self.report.update(status='running', pending_attributes=[])
                 self.persist()
+            if not (maintenance or sku_codes_only or white_images_only) and 'selling_point' in self.report['steps'].get('basic', {}):
+                await self.verify_title_and_colors()
             self.report['validation_errors'] = await self.form_validation_errors()
             blocking_errors = [e for e in self.report['validation_errors']
                                if not (save and not submit_review and e.startswith('商品货号已存在'))]
@@ -1381,6 +1689,14 @@ async def run_dewu_browser(args, product, directory, logger, state_path, *, lear
     maintenance = needs_sku_code_update(previous, args.dewu_resume_url, fingerprint, already_saved)
     sku_current = sku_codes_match(product, previous.get('steps', {}).get('sku'))
     white_current = white_backgrounds_complete(product, previous)
+    title_category = getattr(product, 'title_category', None)
+    if (title_category and title_category != product.category[-1]
+            and previous.get('steps', {}).get('basic', {}).get('title_category') != title_category):
+        # Older reports always recorded the platform category's leaf here.
+        already_saved = maintenance = False
+    if getattr(product, 'sku_images', {}) and not white_current:
+        # Reopen both the color-group and native SKU image flows together.
+        maintenance = False
     sku_codes_only = maintenance and not sku_current
     white_images_only = maintenance and not white_current
     if not submit_review and already_saved and sku_current and white_current:

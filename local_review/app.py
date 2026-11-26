@@ -1,15 +1,17 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from datetime import datetime, timedelta, timezone
 import hashlib
 import hmac
 import json
+import logging
 import os
 from pathlib import Path
 import re
 import sqlite3
+import subprocess
 import tempfile
 import time
 import uuid
@@ -28,6 +30,7 @@ from .semantic import judge_attribute
 from .ui import SCRIPT, STYLES, page
 from .launcher import Launcher, PLATFORMS
 from attribute_runtime import NO_FILL_VALUE_ID, split_multi_choice
+from log_cleanup import cleanup_old_logs
 
 
 SESSION_COOKIE = "km_session"
@@ -311,7 +314,19 @@ def _mutate_review(
                 "resume_expected": run_status not in {"failed", "cancelled", "completed"}}
 
 
-def create_app(settings: Optional[Settings] = None) -> FastAPI:
+async def _maintain_logs():
+    logger = logging.getLogger(__name__)
+    while True:
+        try:
+            archived = await asyncio.to_thread(cleanup_old_logs, apply=True)
+            if archived:
+                logger.info("已归档 %d 个过期日志", len(archived))
+        except (OSError, RuntimeError, subprocess.TimeoutExpired, ValueError) as error:
+            logger.warning("日志归档遇到错误（%s）", error)
+        await asyncio.sleep(24 * 60 * 60)
+
+
+def create_app(settings: Optional[Settings] = None, *, enable_log_cleanup: bool = False) -> FastAPI:
     configured = settings or Settings.from_env()
 
     @asynccontextmanager
@@ -320,7 +335,14 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         backup_if_due(configured)
         remove_expired_originals(configured)
         app.state.launcher = Launcher(configured)
-        yield
+        cleanup_task = asyncio.create_task(_maintain_logs()) if enable_log_cleanup else None
+        try:
+            yield
+        finally:
+            if cleanup_task is not None:
+                cleanup_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await cleanup_task
 
     app = FastAPI(title="快麦商品工作台", docs_url=None, redoc_url=None, lifespan=lifespan)
     app.state.settings = configured
@@ -687,4 +709,4 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
     return app
 
 
-app = create_app()
+app = create_app(enable_log_cleanup=True)

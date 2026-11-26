@@ -107,6 +107,12 @@ class DewuInputTests(unittest.TestCase):
         self.assertEqual(product.listed, '上架')
         self.assertEqual(product.sizes[-1], '3XL')
 
+    def test_explicit_title_category_does_not_replace_listing_category(self):
+        self.write_workbook({**self.fields, '类目': '男士工装裤', '商品类目': '服装 > 长裤 > 工装裤'})
+        product = read_dewu_product(self.excel)
+        self.assertEqual(product.category, ('服装', '长裤', '工装裤'))
+        self.assertEqual(product.summary()['title_category'], '男士工装裤')
+
     def test_only_product_level_workbooks_are_discovered_and_selection_is_exact(self):
         (self.root / '休闲裤模板.xlsx').write_bytes(b'template')
         sibling = self.root / '5.19【双头鹰】副本'
@@ -178,6 +184,29 @@ class DewuInputTests(unittest.TestCase):
         self.assertEqual(product.detail_images[0].parent.name, '详情页图')
         self.assertEqual(product.size_image.parent.name, '尺码信息表')
 
+    def test_new_layout_matches_sku_images_by_excel_color_instead_of_filename_order(self):
+        for old, new in (('11', '1：1'), ('详情页', '详情页图'), ('尺码表', '尺码信息表')):
+            (self.folder / old).rename(self.folder / new)
+        self.write_workbook({**self.fields, '颜色': '花灰，军绿'})
+        green = self.write_image('SKU/军绿.png', size=(800, 800))
+        gray = self.write_image('SKU/花灰.png', size=(800, 800))
+        (self.folder / 'SKU/Thumbs.db').write_bytes(b'ignored')
+
+        product = read_dewu_product(self.excel)
+
+        self.assertEqual(product.initial_images, (self.white, self.folder / '1：1/1.png'))
+        self.assertEqual(list(product.sku_images.items()), [('花灰', gray), ('军绿', green)])
+        self.assertEqual(product.summary()['sku_images'], {'花灰': str(gray), '军绿': str(green)})
+
+    def test_sku_directory_rejects_missing_and_ambiguous_color_images(self):
+        self.write_image('SKU/黑色.png', size=(750, 750))
+        with self.assertRaisesRegex(DewuError, 'SKU.*卡其色.*缺少'):
+            read_dewu_product(self.excel)
+        self.write_image('SKU/卡其色.png', size=(750, 750))
+        self.write_image('SKU/卡其色.jpg', size=(750, 750))
+        with self.assertRaisesRegex(DewuError, 'SKU.*卡其色.*多张'):
+            read_dewu_product(self.excel)
+
     def test_missing_or_ambiguous_size_chart_stops_before_browser(self):
         self.chart.unlink()
         with self.assertRaisesRegex(DewuError, '尺码.*当前 0 张'):
@@ -189,7 +218,7 @@ class DewuInputTests(unittest.TestCase):
 
     def test_missing_required_asset_group_is_rejected(self):
         self.other.unlink()
-        with self.assertRaisesRegex(DewuError, '须包含白底图、11、详情页'):
+        with self.assertRaisesRegex(DewuError, '须包含白底图、11.*详情页'):
             read_dewu_product(self.excel)
 
     def test_too_many_initial_images_are_rejected(self):

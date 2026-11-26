@@ -21,7 +21,7 @@ if ! .venv/bin/python -m local_review.cli has-users >/dev/null 2>&1; then
   exit 1
 fi
 
-mkdir -p "$LAUNCH_AGENTS_DIR" "$SCRIPT_DIR/.local-state/review-center"
+mkdir -p "$LAUNCH_AGENTS_DIR" "$SCRIPT_DIR/logs/review-center"
 
 CANONICAL_SCRIPT_DIR="$(cd "$SCRIPT_DIR" && pwd -P)"
 if [[ "$CANONICAL_SCRIPT_DIR" == "$HOME/Desktop/"* ]]; then
@@ -74,9 +74,9 @@ PY
 }
 
 write_plist "$CENTER_PLIST" "$CENTER_LABEL" "run-review-center.command" \
-  ".local-state/review-center/launchd-center.log" ".local-state/review-center/launchd-center.error.log"
+  "logs/review-center/launchd-center.log" "logs/review-center/launchd-center.error.log"
 write_plist "$TUNNEL_PLIST" "$TUNNEL_LABEL" "run-review-tunnel.command" \
-  ".local-state/review-center/launchd-tunnel.log" ".local-state/review-center/launchd-tunnel.error.log"
+  "logs/review-center/launchd-tunnel.log" "logs/review-center/launchd-tunnel.error.log"
 
 launchctl bootout "$GUI_DOMAIN/$CENTER_LABEL" >/dev/null 2>&1 || true
 launchctl bootout "$GUI_DOMAIN/$TUNNEL_LABEL" >/dev/null 2>&1 || true
@@ -90,7 +90,7 @@ for _ in {1..30}; do
   sleep 1
 done
 if ! curl --fail --silent --max-time 2 "http://127.0.0.1:${REVIEW_PORT}/health" >/dev/null; then
-  echo "审核中心未能启动，请查看 .local-state/review-center/launchd-center.error.log。" >&2
+  echo "审核中心未能启动，请查看 logs/review-center/launchd-center.error.log。" >&2
   exit 1
 fi
 
@@ -99,4 +99,4 @@ open "http://127.0.0.1:${REVIEW_PORT}/" >/dev/null 2>&1 &
 echo "已安装并启动 macOS 持久化服务："
 echo "  本地审核中心：${CENTER_LABEL}"
 echo "  Cloudflare Tunnel：${TUNNEL_LABEL}"
-echo "服务会在登录时自动启动，异常退出后自动重启；日志在 .local-state/review-center/。"
+echo "服务会在登录时自动启动，异常退出后自动重启；日志在 logs/review-center/。"

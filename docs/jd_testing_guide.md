@@ -92,7 +92,8 @@ python3 kuaimai_erp.py \
 - `jd-before-save.json` - 填写完成后的数据快照
 - `jd-before-save.png` - 填写完成后的页面截图
 - `jd-error.png` - 如果出错的错误截图
-- `run.log` - 完整运行日志
+
+完整运行日志在 `logs/output/kuaimai/runs/<timestamp>/run.log`。
 
 ## 常见问题
 

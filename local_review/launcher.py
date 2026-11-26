@@ -20,6 +20,7 @@ from zipfile import BadZipFile
 from .config import PROJECT_DIR, Settings
 from .database import connect, utc_now
 from .service import ApiError, require
+from log_paths import open_log_writer, read_log_tail, writable_log_path
 from platform_registry import PLATFORM_SPECS, canonical_platform_name
 from product_materials import MaterialPathError, current_month_directory, resolve_product_materials
 
@@ -741,13 +742,10 @@ class Launcher:
             result["model_decisions"] = report.get("decisions", [])
             result["model_events"] = report.get("events", [])
             result["model_summary"] = report.get("summary")
-            try:
-                with (self.root / job["id"] / "run.log").open("rb") as handle:
-                    handle.seek(0, 2)
-                    handle.seek(max(0, handle.tell() - 48000))
-                    result["log"] = handle.read().decode("utf-8", errors="replace")
-            except OSError:
-                result["log"] = ""
+            result["log"] = read_log_tail(self.root / job["id"] / "run.log", 48000)
+            for secret in (self.settings.device_token, self.settings.model_api_key, self.settings.deepseek_api_key):
+                if secret:
+                    result["log"] = result["log"].replace(secret, "[已隐藏]")
             if result["model_summary"] is None:
                 errors = [line.split("ERROR |", 1)[-1].strip() for line in result["log"].splitlines() if "ERROR |" in line]
                 result["model_summary"] = {
@@ -760,9 +758,6 @@ class Launcher:
                         "尚无模型诊断记录。任务执行到需要判断的字段时会显示结果。" if job["status"] in ACTIVE else
                         "本次运行未生成模型诊断记录，请结合运行错误排查。",
                 }
-            for secret in (self.settings.device_token, self.settings.model_api_key, self.settings.deepseek_api_key):
-                if secret:
-                    result["log"] = result["log"].replace(secret, "[已隐藏]")
         return result
 
     def history(self) -> list:
@@ -791,7 +786,9 @@ class Launcher:
         with self.locked():
             job = read_json(self._directory(job_id) / "job.json")
             require(job is not None, 404, "job_not_found")
-            return self._public(self._refresh(job), logs=True)
+            job = self._refresh(job)
+        # Archived logs require sequential decompression. Keep it outside the job lock.
+        return self._public(job, logs=True)
 
     def start(self, payload: dict, username: str) -> dict:
         key = payload.get("request_key")
@@ -834,7 +831,7 @@ class Launcher:
             env["PYTHONUNBUFFERED"] = "1"
             atomic_json(directory / "job.json", job)
             try:
-                with (directory / "run.log").open("ab") as log:
+                with open_log_writer(writable_log_path(directory / "run.log"), "ab") as log:
                     child = subprocess.Popen([sys.executable, "-u", "-m", "local_review.launcher_worker", str(directory)],
                                              cwd=PROJECT_DIR, env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
                                              start_new_session=True)

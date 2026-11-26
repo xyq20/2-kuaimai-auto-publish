@@ -3,6 +3,7 @@
 __pycache__/
 *.pyc
 output/
+/logs/
 .DS_Store
 .playwright-cli/
 .local-state/

@@ -61,6 +61,7 @@ from learning_assets import PreparedLearningAsset, prepare_learning_assets
 from learning_client import CloudLearningClient, RetryableCloudError, flush_outbox_async
 from attribute_runtime import AttributeRuntime, ReviewBatchRequired, ReviewRequired
 from ocr_semantics import CURRENT_SESSION, OCRJudgmentRequired, OCRSemanticSession
+from log_paths import ActiveLogFileHandler, writable_log_path
 from historical_readbacks import load_verified_attribute_history
 from review_resume import persist_resume_and_ack, validate_resume
 from pdd_data import PddFields, parse_pdd_fields
@@ -1278,7 +1279,9 @@ def setup_logging(
     artifact_dir.mkdir(parents=True, exist_ok=True)
     logger = logging.getLogger("kuaimai_erp")
     logger.setLevel(logging.INFO)
-    logger.handlers.clear()
+    for handler in logger.handlers[:]:
+        logger.removeHandler(handler)
+        handler.close()
     if redactor is None:
         formatter = logging.Formatter(
             "%(asctime)s | %(levelname)s | %(message)s",
@@ -1292,7 +1295,7 @@ def setup_logging(
         )
     stream = logging.StreamHandler(sys.stdout)
     stream.setFormatter(formatter)
-    file_handler = logging.FileHandler(artifact_dir / "run.log", encoding="utf-8")
+    file_handler = ActiveLogFileHandler(writable_log_path(artifact_dir / "run.log"), encoding="utf-8")
     file_handler.setFormatter(formatter)
     logger.addHandler(stream)
     logger.addHandler(file_handler)

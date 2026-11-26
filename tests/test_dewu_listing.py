@@ -15,10 +15,10 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
-from playwright.async_api import async_playwright
+from playwright.async_api import Error as PlaywrightError, Response, async_playwright
 
 from dewu_data import DEWU_START_URL, DewuError
-from dewu_listing import (DewuListing, choose_resume, image_fingerprint, product_identity,
+from dewu_listing import (DewuListing, choose_resume, image_fingerprint, input_fingerprint, product_identity,
                           needs_sku_code_update, sku_codes_match, run_dewu_browser, REVIEW_ENDPOINT,
                           white_backgrounds_complete, WHITE_BACKGROUND_RECIPE)
 
@@ -27,6 +27,22 @@ DRAFT_URL = 'https://stark.dewu.com/vueProduct/newProductApply/spuEdit/operation
 
 
 class DewuRecoveryTests(unittest.TestCase):
+    def test_sku_image_content_changes_fingerprint_without_changing_legacy_fingerprint(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            excel, chart, image = (root / name for name in ('产品信息.xlsx', '尺码表.png', '军绿.png'))
+            for path in (excel, chart, image):
+                path.write_bytes(path.name.encode())
+            product = SimpleNamespace(excel_path=excel, initial_images=(), detail_images=(), size_image=chart)
+            legacy = input_fingerprint(product)
+            product.sku_images = {'军绿': image}
+            with_sku = input_fingerprint(product)
+            self.assertNotEqual(with_sku, legacy)
+            image.write_bytes(b'new image')
+            self.assertNotEqual(input_fingerprint(product), with_sku)
+            product.sku_images = {}
+            self.assertEqual(input_fingerprint(product), legacy)
+
     def test_saved_receipt_requires_every_sized_code_before_skipping(self):
         product = SimpleNamespace(colors=('卡其色',), sizes=('S', '2XL', '3XL'), sku_code='7076卡其色')
         rows = [{'颜色': '卡其色', '尺码': size, '商品编码': '7076卡其色' + size} for size in product.sizes]
@@ -464,7 +480,9 @@ class DewuDomTests(unittest.IsolatedAsyncioTestCase):
                     await route.fulfill(content_type='text/html; charset=utf-8', body=RUN_HTML + '''
                         <div class="el-form-item">
                           <label class="el-form-item__label">商品品牌</label><input>
-                        </div>''')
+                        </div><script>fetch('/api/v1/h5/biz/nps/applyListConfig')</script>''')
+            elif url.endswith('/api/v1/h5/biz/nps/applyListConfig'):
+                await route.fulfill(status=200, json={'code': 200})
             elif url == 'https://stark.dewu.com/main':
                 events.append('dashboard')
                 await route.fulfill(content_type='text/html; charset=utf-8', body='<main>已登录工作台</main>')
@@ -488,6 +506,51 @@ class DewuDomTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(events, ['start', 'dashboard', 'start', 'authenticated', 'create'])
         self.assertEqual(await self.page.evaluate('[saveClicks, reviewClicks]'), [0, 0])
         self.assertEqual(self.listing.report['status'], 'filled')
+
+    async def test_expired_session_waits_for_login_before_creating(self):
+        await self.prepare_run_boundary()
+        events = []
+        config_path = '/api/v1/h5/biz/nps/applyListConfig'
+
+        async def route_page(route):
+            url = route.request.url
+            if url == DEWU_START_URL:
+                first_visit = 'start' not in events
+                events.append('start')
+                script = f"fetch('{config_path}').then(r => {{if (r.status === 401) location.replace('/');}})"
+                await route.fulfill(content_type='text/html; charset=utf-8', body=RUN_HTML + f'''
+                    <div class="el-form-item">
+                      <label class="el-form-item__label">商品品牌</label><input>
+                    </div><script>setTimeout(() => {script}, {500 if first_visit else 0});</script>''')
+            elif url.endswith(config_path):
+                status = 401 if events.count('start') == 1 else 200
+                events.append(f'config-{status}')
+                await route.fulfill(status=status, json={'code': status})
+            elif url == 'https://stark.dewu.com/':
+                events.append('login')
+                await route.fulfill(content_type='text/html; charset=utf-8', body='''
+                    <main>短信登录 密码登录</main>
+                    <script>setTimeout(() => location.replace('/main'), 600)</script>''')
+            elif url == 'https://stark.dewu.com/main':
+                events.append('dashboard')
+                await route.fulfill(content_type='text/html; charset=utf-8', body='<main>已登录工作台</main>')
+            else:
+                await route.abort()
+
+        async def authenticated():
+            self.assertIn('config-200', events)
+            events.append('authenticated')
+
+        await self.page.route('**/*', route_page)
+        self.listing.login_timeout = 5
+        self.listing.on_authenticated = authenticated
+        self.listing.create = AsyncMock(side_effect=lambda: events.append('create'))
+        await self.listing.run(save=False)
+
+        self.assertEqual(events, [
+            'start', 'config-401', 'login', 'dashboard', 'start', 'config-200', 'authenticated', 'create',
+        ])
+        self.assertEqual(await self.page.evaluate('[saveClicks, reviewClicks]'), [0, 0])
 
     async def test_save_only_clicks_draft_and_never_review(self):
         await self.prepare_run_boundary()
@@ -813,6 +876,89 @@ class DewuDomTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(DewuError, '未收到成功'):
             await self.listing.save_draft()
 
+    async def test_unreadable_save_response_requires_matching_success_page(self):
+        endpoint = '/api/v1/h5/biz/nps/saveOrUpdateDraft'
+        result_path = '/main/newProductApply/spuEdit/result'
+        requests = []
+        result_query, result_text = '', ''
+
+        async def route_page(route):
+            if route.request.url.endswith(endpoint):
+                requests.append(route.request.method)
+                await route.fulfill(json={'code': 200})
+            elif result_path in route.request.url:
+                await route.fulfill(content_type='text/html; charset=utf-8', body=f'<h1>{result_text}</h1>')
+            else:
+                action = (f"fetch('{endpoint}',{{method:'POST'}}).then(r=>r.json())"
+                          f".then(()=>location.href='{result_path}?{result_query}')")
+                await route.fulfill(content_type='text/html; charset=utf-8',
+                                    body=f'<button onclick="{action}">保存草稿</button>')
+
+        await self.page.route('https://stark.dewu.com/**', route_page)
+        for query, text, confirmed in (
+            ('preType=2&articleNumber=NGBL-7076', '提交成功', True),
+            ('preType=2&articleNumber=OTHER', '提交成功', False),
+            ('preType=2&articleNumber=NGBL-7076', '提交失败', False),
+        ):
+            with self.subTest(query=query, text=text):
+                result_query, result_text = query, text
+                await self.page.goto(DRAFT_URL)
+                requests.clear()
+                read_error = PlaywrightError('Network.getResponseBody: No resource with given identifier found')
+                with patch.object(Response, 'body', new=AsyncMock(side_effect=read_error)):
+                    if confirmed:
+                        await self.listing.save_draft()
+                    else:
+                        with self.assertRaisesRegex(DewuError, '保存状态未确认'):
+                            await self.listing.save_draft()
+                self.assertEqual(requests, ['POST'])
+                self.assertEqual(self.listing.report['save_receipt']['response_issue'], 'body_unavailable')
+                self.assertEqual(self.listing.report['save_receipt'].get('confirmed_by'),
+                                 'matching_result_page' if confirmed else None)
+
+    async def test_business_rejection_overrides_matching_success_screen(self):
+        async def route_page(route):
+            if route.request.url.endswith('/saveOrUpdateDraft'):
+                await route.fulfill(json={'code': 20833072, 'msg': '请勿重复保存'})
+            elif '/result?' in route.request.url:
+                await route.fulfill(content_type='text/html; charset=utf-8', body='<h1>提交成功</h1>')
+            else:
+                await route.fulfill(content_type='text/html; charset=utf-8', body='''
+                    <button onclick="fetch('/api/v1/h5/biz/nps/saveOrUpdateDraft',{method:'POST'})
+                      .then(r=>r.json()).then(()=>setTimeout(()=>location.href='/main/newProductApply/spuEdit/result?preType=2&articleNumber=NGBL-7076',50))">保存草稿</button>''')
+        await self.page.route('https://stark.dewu.com/**', route_page)
+        await self.page.goto(DRAFT_URL)
+        with self.assertRaisesRegex(DewuError, '请勿重复保存'):
+            await self.listing.save_draft()
+        self.assertNotIn('confirmed_by', self.listing.report['save_receipt'])
+
+    async def test_saved_multiselect_reads_collapsed_values_without_opening_dropdown(self):
+        html = '''<input placeholder="卖点提炼" value="测试商品">
+            <div class="el-form-item"><label class="el-form-item__label">面料</label>
+              <div class="el-select"><div class="el-select__tags"><span class="el-tag">棉</span>
+                <span class="el-tag">+ 1</span></div><div class="el-input"><input class="el-input__inner"></div></div>
+            </div><script>
+            const root=document.querySelector('.el-select');
+            const owner={$el:root,$options:{name:'ElSelect'},multiple:true,value:['cotton','linen'],
+              selected:[{value:'cotton',currentLabel:'棉'},{value:'linen',currentLabel:'麻'}]};
+            root.__vue__={$options:{name:'ElTooltip'}};
+            root.querySelector('.el-input').__vue__={$parent:owner};
+            </script>'''
+        async def route_page(route):
+            await route.fulfill(content_type='text/html; charset=utf-8', body=html)
+        await self.page.route(DRAFT_URL, route_page)
+        record = Mock()
+        self.listing.attribute_runtime = SimpleNamespace(record_verified_readbacks=record)
+        choice = {'selected': ['棉', '麻'], 'top_level': True}
+        self.listing.report.update(draft_url=DRAFT_URL, attribute_choices={'面料': choice})
+        await self.listing.verify_saved_attributes()
+        record.assert_called_once_with('dewu', {'面料': ['棉', '麻']})
+        record.reset_mock()
+        choice['selected'] = ['棉', '涤纶']
+        with self.assertRaisesRegex(DewuError, '面料保存后回读不一致'):
+            await self.listing.verify_saved_attributes()
+        record.assert_not_called()
+
     async def test_preview_does_not_click_save_or_review(self):
         await self.prepare_run_boundary()
         with patch.object(self.page, 'goto', new=AsyncMock()):
@@ -896,6 +1042,76 @@ class DewuDomTests(unittest.IsolatedAsyncioTestCase):
                          [{'slot': 'generic', 'filename': path.name} for path in paths[1:]])
         self.assertEqual(self.listing.report['uploads']['商品轮播图-1'], records)
         self.assertEqual(self.listing.report['steps']['carousel']['count'], 3)
+
+    async def prepare_color_carousel(self, *, unknown=False):
+        paths, records = await self.prepare_carousel_uploads()
+        self.product.colors = ('花灰', '军绿')
+        self.product.sku_images = {'花灰': paths[1], '军绿': paths[0]}
+        self.product.other_images = (paths[2],)
+        self.listing.report['uploads'] = {'商品图片': records}
+        await self.page.evaluate('''({urls, unknown}) => {
+            const parent = document.querySelector('.el-form-item');
+            const table = document.createElement('table');
+            parent.querySelector('.du-upload').remove();
+            parent.append(table);
+            window.removed = [];
+            const add = (group, url) => {
+                const card = document.createElement('li'); card.className = 'is-success';
+                card.innerHTML = '<div class=w88_img_wrap><img src=data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==><button><i class=el-icon-delete></i></button></div>';
+                group.__vue__.fileList.push({url});
+                group.querySelector('ul').append(card);
+                card.querySelector('button').onclick = () => {
+                    const index = [...card.parentElement.children].indexOf(card);
+                    removed.push(group.__vue__.fileList[index].url);
+                    group.__vue__.fileList.splice(index, 1); card.remove();
+                };
+            };
+            for (const [color, images] of [['军绿', [urls[0], urls[2]]],
+                                            ['花灰', [unknown ? 'https://example.test/manual.png' : urls[0], urls[2]]]]) {
+                const row = table.insertRow(); row.className = 'el-table__row';
+                row.insertCell().innerHTML = `<span class=commodityCarousel-class>${color}</span>`;
+                row.insertCell().innerHTML = '<div class=du-upload><ul class=el-upload-list></ul><input type=file accept=.png,.jpg></div>';
+                const group = row.querySelector('.du-upload'); group.__vue__ = {fileList: []};
+                images.forEach(url => add(group, url));
+                group.querySelector('input').onchange = event => add(group,
+                    'https://cdn.poizon.com/test/' + event.target.files[0].name);
+            }
+        }''', {'urls': [r['url'] for r in records], 'unknown': unknown})
+        return records
+
+    async def test_carousel_fallback_uses_named_color_rows_and_preserves_matching_prefix(self):
+        records = await self.prepare_color_carousel()
+        self.listing.process_white_backgrounds = AsyncMock()
+
+        await self.listing.fill_sku_product_images()
+        await self.listing.fill_sku_product_images()
+
+        urls = [r['url'] for r in records]
+        self.assertEqual(self.listing.report['steps']['carousel'],
+                         {'count': 2, 'groups': [[urls[1], urls[2]], [urls[0], urls[2]]],
+                          'colors': ['花灰', '军绿']})
+        self.assertEqual(await self.page.evaluate('removed'), [urls[2], urls[0]])
+        plans = self.listing.process_white_backgrounds.await_args.args[0]
+        self.assertEqual([plan[3] for plan in plans], [(self.product.sku_images[color],) for color in self.product.colors])
+
+    async def test_carousel_fallback_leaves_unverified_prefill_intact(self):
+        await self.prepare_color_carousel(unknown=True)
+        with self.assertRaisesRegex(DewuError, '花灰.*未匹配'):
+            await self.listing.fill_sku_product_images()
+        self.assertEqual(await self.page.evaluate('removed'), [])
+
+    async def test_final_readback_blocks_unsaved_ai_overwrite(self):
+        await self.page.set_content(COLOR_HTML + '<input placeholder="卖点提炼" value="Excel卖点"><input placeholder="类目" value="男士长袖T恤">')
+        self.product.selling_point = 'Excel卖点'
+        self.product.title_category = 'T恤'
+        await self.listing.colors()
+        with self.assertRaisesRegex(DewuError, '结构化标题类目在保存前'):
+            await self.listing.verify_title_and_colors()
+        await self.page.get_by_placeholder('类目', exact=True).fill('T恤')
+        await self.listing.verify_title_and_colors()
+        await self.page.locator('input[placeholder="请选择或输入标准色"]').fill('深军绿色')
+        with self.assertRaisesRegex(DewuError, '颜色规格在保存前'):
+            await self.listing.verify_title_and_colors()
 
     async def prepare_white_editor(self):
         paths, records = await self.prepare_carousel_uploads()
@@ -1120,6 +1336,71 @@ class DewuDomTests(unittest.IsolatedAsyncioTestCase):
         await self.listing.update_sku_codes()
         self.assertTrue(sku_codes_match(self.product, self.listing.report['steps']['sku']))
 
+    async def prepare_sku_images(self):
+        self.listing.upload_timeout = 2
+        self.product.colors = ('花灰', '军绿')
+        self.product.sku_images = {color: Path(self.directory.name) / (color + '.png')
+                                   for color in self.product.colors}
+        for color, path in self.product.sku_images.items():
+            path.write_bytes(color.encode())
+        await self.page.set_content(SKU_HTML)
+        await self.page.evaluate('''() => {
+            skuColors = ['军绿', '花灰']; renderSku(false);
+            const table = document.querySelector('#skuRows').closest('.el-table');
+            const toggle = document.createElement('span');
+            toggle.className = 'sku-number';
+            toggle.innerHTML = '按SKU维度配置SKU主图：<button role=switch aria-checked=false></button>';
+            table.before(toggle);
+            window.skuUploads = [];
+            toggle.querySelector('button').onclick = e => {
+                e.target.setAttribute('aria-checked', 'true');
+                table.querySelector('thead tr').insertAdjacentHTML('beforeend', '<th>SKU主图</th>');
+                for (const row of document.querySelectorAll('#skuRows tr')) {
+                    const cell = row.insertCell();
+                    cell.className = 'sku-merge-image-column';
+                    cell.innerHTML = `<div class=spu-logo-select><div class=sele-card>
+                        <input type=file accept=".jpg,.png,.jpeg"></div>
+                        <div class=image-wrapper style="width:32px;height:32px" hidden></div></div>`;
+                    cell.querySelector('input').onchange = event => {
+                        const file = event.target.files[0].name;
+                        skuUploads.push([row.cells[0].innerText, row.cells[1].innerText, file]);
+                        const preview = cell.querySelector('.image-wrapper');
+                        preview.style.backgroundImage = `url(https://example.test/${encodeURIComponent(file)})`;
+                        preview.hidden = false;
+                    };
+                }
+            };
+        }''')
+
+    async def test_sku_images_upload_into_each_matching_color_and_resume_by_receipt(self):
+        await self.prepare_sku_images()
+
+        await self.listing.upload_sku_images()
+        await self.listing.upload_sku_images()
+
+        self.assertEqual(await self.page.evaluate('skuUploads'),
+                         [[color, size, color + '.png'] for color in ('军绿', '花灰') for size in ('S', 'M')])
+        self.assertEqual({(r['color'], r['size']) for r in self.listing.report['steps']['sku_images']},
+                         {(color, size) for color in self.product.colors for size in self.product.sizes})
+
+    async def test_sku_images_refuse_unverified_existing_picture(self):
+        await self.prepare_sku_images()
+        await self.page.get_by_role('switch', name='', exact=True).first.click()
+        await self.page.locator('.spu-logo-select input').first.set_input_files(
+            str(self.product.sku_images['花灰']))
+
+        with self.assertRaisesRegex(DewuError, '军绿/S.*已有'):
+            await self.listing.upload_sku_images()
+        self.assertEqual(len(await self.page.evaluate('skuUploads')), 1)
+
+    async def test_sku_images_report_when_category_has_no_native_upload_switch(self):
+        await self.prepare_sku_images()
+        await self.page.locator('.sku-number').evaluate('element => element.remove()')
+
+        with self.assertRaisesRegex(DewuError, '类目未开放'):
+            await self.listing.upload_sku_images()
+        self.assertEqual(await self.page.evaluate('skuUploads'), [])
+
     async def test_sku_code_readback_rejects_platform_reverting_input(self):
         await self.page.set_content(SKU_HTML)
         await self.page.evaluate("failureMode='code'")
@@ -1216,6 +1497,33 @@ class DewuDomTests(unittest.IsolatedAsyncioTestCase):
         await self.page.evaluate("failureMode = 'size'")
         with self.assertRaises(DewuError):
             await self.listing.sku_batch()
+
+    async def test_size_chart_editor_opens_with_other_edit_buttons_present(self):
+        self.product.category = ('服装', '上衣', 'T恤')
+        html = '''<div class="el-form-item"><label class="el-form-item__label">尺码</label>
+          <div class="size-box"><div class="line"><div class="size-title">尺码推荐</div>
+            <button onclick="opened.push('尺码推荐')">编辑</button></div></div>
+          __CHART_ENTRY__
+          <div class="size-box"><div class="line"><div class="size-title">试穿报告</div>
+            <button onclick="opened.push('试穿报告')">编辑</button></div></div>
+        </div>
+        <div class="ant-drawer-content" id="chart-drawer" hidden>添加尺码表<div class="ant-select"></div></div>
+        <script>window.opened=[];function openChart(){
+          opened.push('尺码表');document.getElementById('chart-drawer').hidden=false;
+        }</script>'''
+        # Stop at the fit selector, after the actual click and drawer detection.
+        self.listing.select_container = AsyncMock(side_effect=DewuError('已到偏码说明'))
+        for chart_entry in (
+            '<button onclick="openChart()">添加尺码表</button>',
+            '<div class="size-box"><div class="line"><div class="size-title">尺码表</div>'
+            '<button onclick="openChart()">编辑</button></div></div>',
+        ):
+            with self.subTest(chart_entry=chart_entry):
+                await self.page.set_content(html.replace('__CHART_ENTRY__', chart_entry))
+                with self.assertRaisesRegex(DewuError, '已到偏码说明'):
+                    await self.listing.size_chart()
+                self.assertEqual(await self.page.evaluate('opened'), ['尺码表'])
+                self.assertTrue(await self.page.locator('#chart-drawer').is_visible())
 
     async def test_chinese_parameter_confirmation_preserves_numeric_columns(self):
         await self.page.set_content(CHART_HTML)

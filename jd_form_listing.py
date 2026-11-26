@@ -12,6 +12,7 @@ from field_policies import (
 )
 
 import asyncio
+import copy
 import json
 import re
 from decimal import Decimal, InvalidOperation
@@ -1715,8 +1716,170 @@ class JdFormListing(YouzanFormListing):
             )
         return tuple(chosen_values)
 
+    @staticmethod
+    def _restore_initialized_sizes(
+        data: Mapping[str, Any], base_sizes: Sequence[Mapping[str, Any]]
+    ) -> Tuple[Mapping[str, Any], Tuple[Mapping[str, str], ...]]:
+        """Repair generated JD sizes before duplicate values collapse in Vue.
+
+        An unsaved /jd/detail can invent a category and random size mappings.
+        Only baseSkuId identifies the source size; row order and generated
+        values are not evidence. Saved platform data is never rewritten here.
+        """
+        if data.get("id") or not base_sizes:
+            return data, ()
+
+        def decode(value: Any) -> List[Any]:
+            parsed = json.loads(value) if isinstance(value, str) else value
+            if not isinstance(parsed, list):
+                raise JdFormListingError("京东初始化尺码规格格式异常")
+            return parsed
+
+        def encode(value: List[Any], original: Any) -> Any:
+            return json.dumps(value, ensure_ascii=False) if isinstance(original, str) else value
+
+        sources: Dict[str, Mapping[str, Any]] = {}
+        key_sizes: Dict[str, str] = {}
+        for source in base_sizes:
+            sku_id = str(source.get("base_sku_id") or "")
+            size = str(source.get("size") or "").strip()
+            key = str(source.get("value_key") or size)
+            if not sku_id or not size or sku_id in sources:
+                raise JdFormListingError("基础 SKU 尺码对应关系缺失或重复")
+            if str(source.get("base_item_id") or "") != str(data.get("baseItemId") or ""):
+                raise JdFormListingError("京东初始化商品与基础 SKU 不一致")
+            if key in key_sizes and key_sizes[key] != size:
+                raise JdFormListingError("基础 SKU 尺码标识冲突")
+            key_sizes[key] = size
+            sources[sku_id] = source
+        result = copy.deepcopy(data)
+        rows = result.get("skuList") or []
+        ids = [str(row.get("baseSkuId") or "") for row in rows]
+        if len(set(ids)) != len(ids) or set(ids) != set(sources):
+            raise JdFormListingError("京东初始化 SKU 与基础 SKU 无法一一对应，停止恢复尺码")
+        groups = decode(result.get("specifications"))
+        size_groups = [group for group in groups if group.get("name") == "尺码"]
+        if len(size_groups) != 1:
+            raise JdFormListingError("京东初始化尺码分组不是唯一项")
+        restored_values: Dict[str, Mapping[str, Any]] = {}
+        report = []
+        for row, sku_id in zip(rows, ids):
+            original = row.get("skuSpecifications")
+            specs = decode(original)
+            sizes = [spec for spec in specs if spec.get("name") == "尺码"]
+            if len(sizes) != 1:
+                raise JdFormListingError("京东初始化 SKU 缺少唯一尺码：" + sku_id)
+            spec = sizes[0]
+            source = sources[sku_id]
+            expected = str(source["size"]).strip()
+            before = str(spec.get("value") or "")
+            key = str(source.get("value_key") or expected)
+            spec.update(value=expected, valueKey=key, checked=True, extendValues={})
+            if "propValueId" in spec:
+                spec["propValueId"] = ""
+            row["skuSpecifications"] = encode(specs, original)
+            restored_values[key] = copy.deepcopy(spec)
+            report.append({"base_sku_id": sku_id, "before": before, "after": expected})
+        # Use the source's order for the selector, independently of API row order.
+        size_groups[0]["values"] = [restored_values[key] for key in key_sizes]
+        result["specifications"] = encode(groups, data.get("specifications"))
+        return result, tuple(report)
+
+    async def _read_base_size_skus(self) -> Sequence[Mapping[str, Any]]:
+        """Read the base form's SKU identity and size without changing it."""
+        return await self.drawer.evaluate(
+            """root => {
+              const seen = new Set(), forms = [];
+              for (const el of root.querySelectorAll('.block-specification-list')) {
+                let vm = el.__vue__;
+                while (vm && vm.platform !== 'base') vm = vm.$parent;
+                if (vm && !seen.has(vm) && Array.isArray(vm.skuList)) {
+                  seen.add(vm); forms.push(vm);
+                }
+              }
+              if (!forms.length) return [];
+              if (forms.length !== 1) throw new Error('基础 SKU 表单不是唯一项');
+              const vm = forms[0], rows = [];
+              for (const row of vm.skuList.filter(row => !row.isGray)) {
+                const specs = typeof row.skuSpecifications === 'string'
+                  ? JSON.parse(row.skuSpecifications) : (row.skuSpecifications || []);
+                const sizes = specs.filter(spec => spec.name === '尺码');
+                if (!sizes.length) continue;
+                if (sizes.length !== 1) throw new Error('基础 SKU 尺码不是唯一项');
+                rows.push({base_sku_id: String(row.id || ''),
+                  base_item_id: String(row.baseItemId || vm.self_form?.id || ''),
+                  size: String(sizes[0].value || ''),
+                  value_key: String(sizes[0].valueKey || sizes[0].value || '')});
+              }
+              return rows;
+            }"""
+        )
+
+    async def _verify_base_size_skus(self) -> Mapping[str, Any]:
+        sources = getattr(self, "_base_size_skus", ())
+        if not sources:
+            return {}
+        rows = await self.panel.evaluate(
+            """panel => {
+              let vm = panel.querySelector('.block-specification-list')?.__vue__;
+              while (vm && (vm.platform !== 'jd' || !Array.isArray(vm.skuList))) vm = vm.$parent;
+              return (vm?.skuList || []).filter(row => !row.isGray).map(row => {
+                const specs = typeof row.skuSpecifications === 'string'
+                  ? JSON.parse(row.skuSpecifications) : (row.skuSpecifications || []);
+                return {id: String(row.baseSkuId || ''),
+                  sizes: specs.filter(s => s.name === '尺码').map(s => s.value)};
+              });
+            }"""
+        )
+        expected = {str(row["base_sku_id"]): self._size_spec_option(row["size"]) for row in sources}
+        if len(rows) != len(expected) or {row["id"] for row in rows} != set(expected):
+            raise JdFormListingError("京东尺码恢复后 SKU 数量或标识与基础资料不一致")
+        for row in rows:
+            if len(row["sizes"]) != 1 or self._size_spec_option(row["sizes"][0]) != expected[row["id"]]:
+                raise JdFormListingError("京东 SKU 尺码与基础资料不一致：" + row["id"])
+        return {"row_count": len(rows), "sizes": tuple(dict.fromkeys(expected.values()))}
+
     async def open(self) -> "JdFormListing":
         self._start_api_capture()
+        self._base_size_skus = await self._read_base_size_skus()
+        recovery_errors: List[Exception] = []
+        detail_pattern = re.compile(r"/jd/detail\.json(?:\?.*)?$")
+        detail_done = asyncio.Event()
+        detail_loaded = await self.drawer.evaluate(
+            """root => Array.from(root.querySelectorAll('.block-specification-list')).some(el => {
+              let vm = el.__vue__;
+              while (vm && (vm.platform !== 'jd' || !Array.isArray(vm.skuList))) vm = vm.$parent;
+              return Boolean(vm?.skuList?.length);
+            })"""
+        )
+
+        async def restore_detail(route: Any) -> None:
+            payload = None
+            try:
+                response = await route.fetch(timeout=30_000)
+                try:
+                    original = await response.json()
+                    data = original.get("data")
+                    if isinstance(data, Mapping):
+                        restored, report = self._restore_initialized_sizes(data, self._base_size_skus)
+                        if report:
+                            payload = {**original, "data": restored}
+                            if self.logger is not None:
+                                self.logger.info("京东初始化尺码已按基础 SKU 标识恢复（%s 行）：%s", len(report), report)
+                except Exception as exc:
+                    recovery_errors.append(exc)
+                if payload is not None:
+                    await route.fulfill(response=response, json=payload)
+                else:
+                    await route.fulfill(response=response)
+            except Exception as exc:
+                recovery_errors.append(exc)
+                await route.abort()
+            finally:
+                detail_done.set()
+
+        if self._base_size_skus:
+            await self.page.route(detail_pattern, restore_detail)
         tab = self.drawer.get_by_role("tab", name="京东资料", exact=True)
         try:
             await tab.wait_for(state="visible", timeout=30_000)
@@ -1724,10 +1887,30 @@ class JdFormListing(YouzanFormListing):
                 await tab.click(timeout=30_000)
             panel = self.drawer.get_by_role("tabpanel", name="京东资料", exact=True)
             await panel.wait_for(state="visible", timeout=30_000)
+            if self._base_size_skus and not detail_loaded:
+                # A visible tab (and even an original fetch response event) is
+                # not proof that the normalized detail has reached the form.
+                await asyncio.wait_for(detail_done.wait(), timeout=30)
+            if recovery_errors:
+                raise JdFormListingError("京东初始化尺码恢复失败：" + str(recovery_errors[0])) from recovery_errors[0]
+            self.panel = panel
+            await self._raise_as_jd(super()._wait_for_loading_masks())
+            if self._base_size_skus and not detail_loaded:
+                await self.page.wait_for_function(
+                    """panel => {
+                      let vm = panel.querySelector('.block-specification-list')?.__vue__;
+                      while (vm && (vm.platform !== 'jd' || !Array.isArray(vm.skuList))) vm = vm.$parent;
+                      return Boolean(vm?.skuList?.length);
+                    }""",
+                    arg=await panel.element_handle(), timeout=30_000,
+                )
+        except JdFormListingError:
+            raise
         except Exception as exc:
             raise JdFormListingError("找不到可切换的京东资料页签") from exc
-        self.panel = panel
-        await self._raise_as_jd(super()._wait_for_loading_masks())
+        finally:
+            if self._base_size_skus:
+                await self.page.unroute(detail_pattern, restore_detail)
         if self.logger is not None:
             self.logger.info('京东资料页签已打开')
         return self
@@ -4614,6 +4797,7 @@ class JdFormListing(YouzanFormListing):
         attributes = await self.fill_attributes(fields)
         color_spec_values = await self.reapply_echoed_color_spec_values()
         size_spec_values = await self.reapply_required_size_spec_values()
+        size_source_verification = await self._verify_base_size_skus()
         sku = await self.fill_sku_batch(fields.fields)
         sku_attributes = await self.apply_sku_thickness(fields.fields)
         prices = await self.fill_summary_prices(fields.fields)
@@ -4640,6 +4824,7 @@ class JdFormListing(YouzanFormListing):
             "attributes": attributes,
             "color_spec_values": color_spec_values,
             "size_spec_values": size_spec_values,
+            "size_source_verification": size_source_verification,
             "sku_batch": sku,
             "sku_attributes": sku_attributes,
             "summary_prices": prices,
@@ -4673,6 +4858,7 @@ class JdFormListing(YouzanFormListing):
         size_bindings = await self._size_spec_binding_snapshot()
         if any(not binding["valid"] for value in size_bindings for binding in value["bindings"]):
             raise JdFormListingError("京东保存后必填尺码选项绑定缺失")
+        await self._verify_base_size_skus()
         material = await self._verify_single_material(fields, expected_attributes)
         attributes = await self._verify_persisted_attributes(
             expected_attributes, material

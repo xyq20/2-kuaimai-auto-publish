@@ -1,3 +1,4 @@
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
@@ -5,6 +6,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+from threading import Event
 import time
 import unittest
 from unittest.mock import Mock, patch
@@ -19,12 +21,17 @@ from local_review.database import migrate, transaction, utc_now
 from local_review.launcher import Launcher, ProductCatalog, atomic_json, build_command, external_runner_active
 from local_review.security import create_user
 from local_review.service import ApiError
+from log_cleanup import cleanup_old_logs
+from log_paths import central_log_path
 
 
 class WorkbenchTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.root = Path(self.temp.name)
+        log_root = patch("log_paths.LOGS_ROOT", self.root / "logs")
+        log_root.start()
+        self.addCleanup(log_root.stop)
         self.product = self.root / 'products' / '测试款 + 1001' / '产品信息.xlsx'
         self.product.parent.mkdir(parents=True)
         book = Workbook()
@@ -214,11 +221,57 @@ class WorkbenchTests(unittest.TestCase):
         stored = json.loads((self.launcher.root/job['id']/'job.json').read_text())
         output = Path(stored['output_dir']); output.mkdir(parents=True, exist_ok=True)
         atomic_json(output/'model-judgments.json', {'decisions': []})
-        (self.launcher.root/job['id']/'run.log').write_text('ERROR | 小红书类目路径不匹配\n')
+        legacy_log = self.launcher.root / job['id'] / 'run.log'
+        central_log_path(legacy_log).unlink()
+        legacy_log.write_text('ERROR | 小红书类目路径不匹配\n')
         body = self.launcher._public(stored, logs=True)
         self.assertIsNone(body['model_summary']['api_call_count'])
         self.assertIn('旧版', body['model_summary']['not_called_reason'])
         self.assertIn('路径不匹配', body['model_summary']['stop_reason'])
+
+    def test_archived_task_log_remains_visible_and_redacted(self):
+        job = self.fake_start()
+        legacy_log = self.launcher.root / job['id'] / 'run.log'
+        log = central_log_path(legacy_log)
+        log.write_text(
+            '之前的运行信息\n' * 10000 + 'ERROR | 失败原因 ' + self.settings.device_token + '\n',
+            encoding='utf-8',
+        )
+        os.utime(log, (1, 1))
+        with patch('log_cleanup._open_files', return_value=set()):
+            self.assertEqual(len(cleanup_old_logs(self.root / 'logs', apply=True)), 1)
+        self.assertFalse(log.exists())
+
+        self.login()
+        response = self.client.get('/api/launcher/jobs/' + job['id'])
+        self.assertEqual(response.status_code, 200)
+        body = response.json()
+        self.assertIn('ERROR | 失败原因', body['log'])
+        self.assertEqual(body['model_summary']['stop_reason'], '失败原因 [已隐藏]')
+        self.assertNotIn(self.settings.device_token, body['log'])
+
+    def test_slow_log_read_allows_other_job_requests(self):
+        job = self.fake_start()
+        directory = self.launcher.root / job['id']
+        atomic_json(directory / 'result.json', dict(exit_code=0, cancelled=False, finished_at=utc_now()))
+        reading = Event()
+        release = Event()
+
+        def slow_log_read(*_):
+            reading.set()
+            self.assertTrue(release.wait(timeout=5))
+            return 'archive tail'
+
+        with patch('local_review.launcher.read_log_tail', side_effect=slow_log_read):
+            with ThreadPoolExecutor(2) as pool:
+                detail = pool.submit(self.launcher.get, job['id'])
+                try:
+                    self.assertTrue(reading.wait(timeout=3))
+                    history = pool.submit(self.launcher.history).result(timeout=3)
+                    self.assertEqual(history[0]['id'], job['id'])
+                finally:
+                    release.set()
+                self.assertEqual(detail.result(timeout=3)['log'], 'archive tail')
 
     def test_api_requires_login_admin_and_same_origin_for_mutations(self):
         self.assertEqual(self.client.get('/api/launcher/products').status_code,401)
@@ -331,11 +384,16 @@ class WorkbenchTests(unittest.TestCase):
         first = self.fake_start()
         directory = self.launcher.root/first['id']
         atomic_json(directory/'result.json',dict(exit_code=0,cancelled=False,finished_at=utc_now()))
-        (directory/'run.log').write_text('完成 '+self.settings.device_token)
+        legacy_log = directory / 'run.log'
+        self.assertFalse(legacy_log.exists())
+        central_log = central_log_path(legacy_log)
+        self.assertTrue(central_log.is_file())
+        central_log.write_text('完成 ' + self.settings.device_token)
         restarted = Launcher(self.settings)
         result = restarted.get(first['id'])
         self.assertEqual(result['status'],'completed')
         self.assertTrue(all(s['status']=='success' for s in result['stages']))
+        self.assertIn('完成', result['log'])
         self.assertNotIn(self.settings.device_token,result['log'])
         self.assertNotIn('pid',result)
         self.assertNotIn('output_dir',result)
